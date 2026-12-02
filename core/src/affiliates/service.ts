@@ -11,6 +11,7 @@ import { DomainError } from '../flows/orders.js'
 import type { Ctx } from '../context.js'
 import { fixUsdUnits as fixUsdUnitsRaw, UsdBelowOneUnitError, pixNet, fmtUsd, fmtBrl, type BuyRate } from './money.js'
 import type { UsdQuote } from './quotes.js'
+import { exceptionSummary, possiblySentAffiliateAttempts } from './exceptions.js'
 
 export type BeneficiaryKind = 'affiliate' | 'partner_percent'
 export const BENEFICIARY_KINDS: readonly BeneficiaryKind[] = ['affiliate', 'partner_percent']
@@ -22,7 +23,7 @@ const ORDER_REF = /^[A-Za-z0-9._:-]{1,64}$/
 /** Cotação "no instante do Pix" só quando o evento chega até este atraso; depois é importação (backfill) e é dito assim. */
 export const AT_PIX_WINDOW_MS = 15 * 60_000
 /** Tentativas que podem já ter saído para a rede: a partir daqui ninguém "desfaz" um pagamento, só reconcilia. */
-const MAYBE_SENT = ['broadcast_pending', 'broadcast_sent', 'unknown', 'manual_review', 'confirmed']
+const MAYBE_SENT = possiblySentAffiliateAttempts
 
 export type CommissionInput = {
   sourceEventId: string; beneficiaryRef: string; kind: BeneficiaryKind; orderRef?: string | null
@@ -302,23 +303,43 @@ export async function voidCommission(ctx: Ctx, merchantId: string, commissionId:
   affiliatesOn(ctx)
   if (!/^[a-z0-9_]{2,64}$/.test(reasonCode)) throw new DomainError('invalid_reason_code', 'reason_code deve ser um código simples (a-z, 0-9, _)')
   assertValidDate(occurredAt)
-  // Toda recusa é decidida ANTES de qualquer efeito e devolvida para fora da transação (nada fica gravado, só a exceção durável abaixo).
+  // A recusa grava só a exceção sob a trava da comissão. A resposta 409 é emitida após o commit.
   const refusal = await withTx(ctx.db, async tx => {
     const c = await lockCommissionAndSettlement(tx, merchantId, commissionId)
+    const refuse = async (code: string, detail: string, evidence: { id: string; created_at: Date }[] = []) => {
+      const fact = createHash('sha256').update(JSON.stringify([code, reasonCode, c.settlement_id, evidence.map(e => e.id)])).digest('hex')
+      // Linhas anteriores à migração não carregam a identidade do fato. Evidência posterior permite nova ocorrência.
+      const latestEvidence = evidence.reduce((latest, row) => Math.max(latest, row.created_at.getTime()), 0)
+      await tx.query(
+        `INSERT INTO state_transitions (entity, entity_id, from_state, to_state, reason, source, exception_fact_key, exception_code)
+         SELECT 'affiliate_exception',$1,$2,'affiliate_clawback_needed',$3,'api',$4,$6
+         WHERE NOT EXISTS (
+           SELECT 1 FROM state_transitions
+           WHERE entity='affiliate_exception' AND entity_id=$1 AND source='api' AND to_state='affiliate_clawback_needed'
+             AND reason=$3 AND (exception_fact_key=$4 OR (exception_fact_key IS NULL AND from_state=$2 AND created_at >= $5))
+         )
+         ON CONFLICT (entity_id, source, exception_fact_key) WHERE exception_fact_key IS NOT NULL DO NOTHING`,
+        [commissionId, c.status, reasonCode, fact, new Date(latestEvidence), code])
+      return { code, detail }
+    }
     if (c.status === 'voided') return null
-    if (c.status === 'settled') return { code: 'already_settled', state: c.status, detail: 'comissão já paga na cadeia: a devolução precisa de uma pessoa (exceção registrada)' }
+    if (c.status === 'settled') return refuse('already_settled', 'comissão já paga na cadeia: a devolução precisa de uma pessoa (exceção registrada)')
     // Liquidação travada na MESMA ordem do diário: a decisão de anular e o pré-envio do worker ficam serializados;
     // as tentativas são lidas só depois de a trava chegar (nunca uma contagem anterior ao commit do worker).
     let attempts = 0
     if (c.settlement_id) {
-      const rows = (await tx.query(`SELECT status FROM settlement_attempts WHERE settlement_id=$1 FOR UPDATE`, [c.settlement_id])).rows
+      const rows = (await tx.query(`SELECT id, status, created_at FROM settlement_attempts WHERE settlement_id=$1 ORDER BY id FOR UPDATE`, [c.settlement_id])).rows
       attempts = rows.length
-      if (rows.some(a => MAYBE_SENT.includes(a.status))) return { code: 'payout_in_flight', state: c.status, detail: 'o pagamento pode já ter saído para a rede: fica para reconciliação e uma pessoa (exceção registrada)' }
+      const possiblySent = rows.filter(a => MAYBE_SENT.includes(a.status))
+      if (possiblySent.length) return refuse('payout_in_flight', 'o pagamento pode já ter saído para a rede: fica para reconciliação e uma pessoa (exceção registrada)', possiblySent)
     }
     if ((c.status === 'released' || c.status === 'settling') && c.custody === 'pool') { // só o que entrou no disponível custodiado sai dele
       const bal = await balances(tx, c.beneficiary_id)
       if (bal.available - BigInt(c.usd_units) < 0n) {
-        return { code: 'withdrawal_in_progress', state: c.status, detail: `saque em andamento consome este crédito (disponível US$ ${fmtUsd(bal.available)}); resolva o saque (pago ou falhou) antes de anular (exceção registrada)` }
+        const blocking = (await tx.query(
+          `SELECT id, created_at FROM affiliate_withdrawals WHERE beneficiary_id=$1
+            AND status IN ('requested','paid','settling','settled') ORDER BY id`, [c.beneficiary_id])).rows
+        return refuse('withdrawal_in_progress', `saque em andamento consome este crédito (disponível US$ ${fmtUsd(bal.available)}); resolva o saque (pago ou falhou) antes de anular (exceção registrada)`, blocking)
       }
     }
     // Daqui em diante só efeitos. Nada saiu: segura a liquidação ANTES de anular; sem tentativa, a liquidação encerra;
@@ -333,14 +354,7 @@ export async function voidCommission(ctx: Ctx, merchantId: string, commissionId:
       [c.beneficiary_id, (-BigInt(c.usd_units)).toString(), c.id, `void:${c.id}`])
     return null
   })
-  if (refusal) {
-    // Exceção durável em transação própria (a recusa não pode apagar o registro); uma por motivo.
-    await withTx(ctx.db, async tx => {
-      const dup = (await tx.query(`SELECT 1 FROM state_transitions WHERE entity='affiliate_exception' AND entity_id=$1 AND reason=$2`, [commissionId, reasonCode])).rowCount
-      if (!dup) await recordTransition(tx, 'affiliate_exception', commissionId, refusal.state, 'affiliate_clawback_needed', 'api', reasonCode)
-    })
-    throw new DomainError(refusal.code, refusal.detail, 409)
-  }
+  if (refusal) throw new DomainError(refusal.code, refusal.detail, 409)
   return commissionView(ctx, merchantId, commissionId)
 }
 
@@ -666,8 +680,7 @@ export async function aggregateView(ctx: Ctx, merchantId: string) {
             count(*) FILTER (WHERE w.kind='wallet' AND w.status='settled')::int AS wallet_settled,
             coalesce(sum(w.net_minor) FILTER (WHERE w.kind='pix' AND w.status='paid'),0)::text AS brl_paid_minor
        FROM affiliate_withdrawals w JOIN affiliate_beneficiaries b ON b.id=w.beneficiary_id WHERE b.merchant_id=$1`, [merchantId])).rows[0]
-  const exceptions = (await ctx.db.query(
-    `SELECT count(*)::int AS n FROM state_transitions t JOIN affiliate_commissions c ON c.id=t.entity_id WHERE t.entity='affiliate_exception' AND c.merchant_id=$1`, [merchantId])).rows[0].n
+  const exceptions = await exceptionSummary(ctx.db, merchantId)
   const sample = (await ctx.db.query(`SELECT b.beneficiary_ref FROM affiliate_beneficiaries b WHERE b.merchant_id=$1 ORDER BY (SELECT count(*) FROM affiliate_commissions c WHERE c.beneficiary_id=b.id) DESC, b.id LIMIT 3`, [merchantId])).rows.map(r => r.beneficiary_ref as string)
   const q = await affiliatesOn(ctx).quotes.quote(ctx.now())
   return {
@@ -677,7 +690,7 @@ export async function aggregateView(ctx: Ctx, merchantId: string) {
     quote_modes: { backfill: r.backfill, launch: r.launch, at_pix: r.commissions - r.backfill - r.launch },
     usd_settled_on_chain: { units: r.usd_settled, usd: fmtUsd(BigInt(r.usd_settled)) },
     withdrawals: { total: w.withdrawals, pix_requested: w.pix_requested, pix_paid_declared: w.pix_paid_declared, wallet_settled: w.wallet_settled, brl_paid_declared: fmtBrl(BigInt(w.brl_paid_minor)) },
-    exceptions_for_human: exceptions, sample_refs: sample, // pseudônimos do lojista público: páginas públicas de exemplo
+    exceptions, exceptions_for_human: exceptions.open, sample_refs: sample, // pseudônimos do lojista público: páginas públicas de exemplo
     rate_now: q.ok ? { price4: q.quote.price4.toString(), brl_per_usd: (Number(q.quote.price4) / 10_000).toFixed(4), source: q.quote.source, at: q.quote.at.toISOString(), age_s: q.quote.ageS } : { unavailable: q.detail, provider_http_status: q.httpStatus ?? null },
     currency: { symbol: 'USD', token: ctx.chain.token, chain_id: ctx.chain.chainId, chain_env: chainEnv(ctx) },
     evidence: { pix: 'declared_by_merchant', wallet: 'chain_confirmed', settlement: settleOn(ctx.affiliates) ? 'enabled' : 'disabled' },

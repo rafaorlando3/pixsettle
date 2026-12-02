@@ -88,8 +88,10 @@ describe('shadow atomic storage and receipts', () => {
     await expect(ingestShadowBatch(db, v, ctx)).rejects.toThrow('shadow_receipt_invalid'); expect(await counts(db)).toEqual({ streams: 1, events: 1, batches: 1 })
   })
   it('008 rollback/reapply removes only shadow tables, preserving the complete core snapshot', async () => {
-    const db = await dbNew(), before = await coreSnapshot(db); await ingestShadowBatch(db, checked(), trusted())
+    const db = await dbNew()
     while ((await lastApplied(db))! > '008_pilot_shadow.sql') await rollback(db, (await lastApplied(db))!)
+    const before = await coreSnapshot(db)
+    await ingestShadowBatch(db, checked(), trusted())
     expect(await rollback(db, '008_pilot_shadow.sql')).toEqual({ undone: '008_pilot_shadow.sql' })
     for (const t of ['pilot_shadow_streams','pilot_shadow_events','pilot_shadow_batches']) expect((await db.query('SELECT to_regclass($1) AS t', [t])).rows[0].t).toBeNull()
     expect(await coreSnapshot(db)).toEqual(before); expect(await migrate(db)).toContain('008_pilot_shadow.sql'); expect(await counts(db)).toEqual({ streams: 0, events: 0, batches: 0 })

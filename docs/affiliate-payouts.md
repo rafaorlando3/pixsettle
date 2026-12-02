@@ -564,3 +564,29 @@ upgrades or repairs a bound database (repair is a manual, recorded operation; pr
   trigger planted with the guard's name in R on an unbound v7.2-schema database makes the bind roll back with the database
   unchanged; H2 in both variants; seal ordering and idempotency. The v7.4 test "K2" now expects the right profile to be refused on a b8cc379
   identity as well.
+
+### Ocorrências para revisão humana
+
+O resumo autenticado inclui `exceptions: {open, total, oldest_open_at}`. `exceptions_for_human` é o
+mesmo número de ocorrências abertas. O total inclui as resolvidas e consolida confirmações repetidas pelo
+diário para a mesma comissão e transação. A leitura pública mostra somente as contagens. As transições
+originais permanecem no histórico.
+
+- `GET /api/v1/affiliates/exceptions` retorna `{exceptions, next_after_id}` do lojista autenticado.
+  O filtro `status` aceita `open` (padrão), `resolved` ou `all`. A ordem é pelo ID crescente da ocorrência.
+  Use `limit` de 1 a 100 (padrão 100) e `after_id` com o cursor da página anterior. Os IDs são strings.
+  Valores BRL e USD são inteiros em texto com moeda e escala. `network_status` é `confirmed`, `not_sent`
+  ou `unknown`, conforme o diário da liquidação da comissão. Se houver indício de consumo por saque do
+  pool, a resposta usa `unknown` quando a saída da comissão não estiver confirmada. O pool contabiliza
+  saques por beneficiário. `exception_code` identifica o tipo da recusa quando ele foi registrado.
+- `POST /api/v1/affiliates/exceptions/{id}/resolve` recebe `Idempotency-Key` e um JSON com
+  `note` (1 a 2000 caracteres após trim) e `resolved_by` (referência interna opaca do operador).
+  A credencial autentica o lojista, que declara o identificador da pessoa. Use a identidade obtida da sessão
+  do operador e mantenha a nota livre de dados pessoais e credenciais.
+  A resposta 200 contém `id`, `resolved_by`, `resolved_at` e `note`. A mesma chave com o mesmo
+  caso, nota e ator retorna a resposta original. Uma chave nova para o mesmo caso já resolvido ou uma
+  chave reaproveitada com outro conteúdo retorna 409. IDs de outro lojista retornam 404.
+- A baixa acrescenta apenas uma transição e seu registro de idempotência. Uma ocorrência posterior fica aberta.
+  A migração 018 é aditiva. Após gravar baixas ou novas identidades de fatos, preserve-a durante a reversão
+  do código. A versão anterior voltaria a contar o histórico, inclusive as baixas, e manteria o Odin bloqueado
+  até a reinstalação desta correção.

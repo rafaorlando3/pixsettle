@@ -77,6 +77,13 @@ describe('ingestão por lote assinado alimenta o domínio', () => {
     expect((await e.applications()).at(-1)!.result).toBe('skipped_amount_changed')
     expect((await e.domain())[0]).toMatchObject({ brl: '1234', status: 'pending' })
     expect((await e.db.query(`SELECT count(*)::int AS n FROM state_transitions WHERE entity='affiliate_exception' AND to_state='affiliate_amount_changed'`)).rows[0].n).toBe(1)
+    // Nova revisão sem fato novo, depois outra com valor divergente diferente.
+    for (const [amount, day, count] of [[999, '05T01', 1], [998, '05T02', 2]] as const) {
+      const previous = (await e.db.query('SELECT last_batch_sha256 FROM affiliate_commission_streams')).rows[0].last_batch_sha256
+      await e.ingest(batch([ev(1, { amount_minor: amount, source_updated_at: `2026-10-${day}:00:00Z` })], { previous_batch_sha256: previous }))
+      expect(await e.apply()).toEqual({ applied: 1, failed: 0, retry: false })
+      expect((await e.db.query(`SELECT count(*)::int AS n FROM state_transitions WHERE entity='affiliate_exception' AND to_state='affiliate_amount_changed'`)).rows[0].n).toBe(count)
+    }
     // afiliado, pedido ou data trocados com o mesmo id e valor: não é a mesma comissão; nada liberado sobre o domínio antigo
     const other = 'aff_' + 'c'.repeat(32)
     await e.ingest(batch([ev(1, { affiliate_id: other, status: 'active', released_at: '2026-10-06T00:00:00Z', source_updated_at: '2026-10-06T00:00:00Z' })], { previous_batch_sha256: (await e.db.query(`SELECT last_batch_sha256 FROM affiliate_commission_streams`)).rows[0].last_batch_sha256 }))

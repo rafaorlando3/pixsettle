@@ -188,6 +188,7 @@ describe('v7.3: banco preso ao perfil da instância', () => {
     const url = await freshUrl()
     await boot(env(url, REHEARSAL))
     const db = createPool(url, { profileFingerprint: profileFingerprint(REH) }) // só quem declara o perfil mexe no banco preso
+    await rollback(db, '018_affiliate_exception_resolution.sql')
     await rollback(db, '017_affiliate_created_amount_lock.sql') // deixa uma migração de negócio pendente
     await db.end()
     const before = await snapshot(url)
@@ -554,6 +555,7 @@ describe('v7.4: o cadastro do lojista não migra nem prende', () => {
     expect(r.status, r.stderr).toBe(0)
     expect(JSON.parse(r.stdout)).toMatchObject({ ok: true, merchant_id: 'mer_EQUILIBRIUM01', created: true })
     const db = createPool(url, { profileFingerprint: profileFingerprint(REH) })
+    await rollback(db, '018_affiliate_exception_resolution.sql')
     await rollback(db, '017_affiliate_created_amount_lock.sql'); await db.end()
     r = run(env(url, REHEARSAL)) // migração pendente: só o boot migra
     expect(r.status).toBe(1); expect(r.stderr).toMatch(/database_not_ready.*017_affiliate_created_amount_lock/)

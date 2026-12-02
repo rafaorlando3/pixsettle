@@ -125,7 +125,18 @@ export async function applyCommissionRevisions(ctx: Ctx, origin: string, store: 
         // Campos imutáveis mudaram depois de a comissão nascer (valor, afiliado, pedido, tipo ou data): nada é liberado nem anulado
         // sobre o domínio antigo; a divergência fica registrada para uma pessoa, campo a campo.
         const code = changed.length === 1 && changed[0] === 'amount_minor' ? 'affiliate_amount_changed' : 'affiliate_identity_changed'
-        await withTx(ctx.db, tx => recordTransition(tx, 'affiliate_exception', prior.id, prior.status, code, 'apply', `${changed.join(',')} (${r.revision.slice(0, 12)})`))
+        const reason = `${changed.join(',')} (${r.revision.slice(0, 12)})`
+        const observed = { amount_minor: r.amount_minor, affiliate_id: r.affiliate_id, kind: kindOf(r.affiliate_id), order_id: r.order_id, created_at: r.created_at }
+        const fact = createHash('sha256').update(canonicalJson(changed.map(field => [field, observed[field as keyof typeof observed]]))).digest('hex')
+        await withTx(ctx.db, tx => tx.query(
+            `INSERT INTO state_transitions (entity, entity_id, from_state, to_state, reason, source, exception_fact_key)
+             SELECT 'affiliate_exception',$1,$2,$3,$4,'apply',$5
+             WHERE NOT EXISTS (
+               SELECT 1 FROM state_transitions WHERE entity='affiliate_exception' AND entity_id=$1 AND source='apply'
+               AND to_state=$3 AND exception_fact_key IS NULL AND reason=$4
+             )
+             ON CONFLICT (entity_id, source, exception_fact_key) WHERE exception_fact_key IS NOT NULL DO NOTHING`,
+          [prior.id, prior.status, code, reason, fact]))
         result = code === 'affiliate_amount_changed' ? 'skipped_amount_changed' : 'skipped_identity_changed'; commissionId = prior.id
       } else if (r.status === 'voided' || r.status === 'lost') {
         if (!prior) { result = 'skipped_void_on_first_sight' } // nunca existiu no domínio: nada a anular, nada a pagar

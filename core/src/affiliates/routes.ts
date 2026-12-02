@@ -7,6 +7,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { createHash } from 'node:crypto'
 import type { Ctx } from '../context.js'
 import { DomainError } from '../flows/orders.js'
+import { listExceptions, resolveException } from './exceptions.js'
 import {
   createCommission, releaseCommission, voidCommission, adjustCommission, retryCommissionPayout, registerWallet, simulateWithdrawal, createWithdrawal, markWithdrawal,
   beneficiaryView, commissionView, withdrawalView, aggregateView, REF, type BeneficiaryKind, type LaunchQuote,
@@ -38,6 +39,8 @@ function launchQuoteOf(q: any): { ok: true; quote: LaunchQuote | null } | { ok: 
     return { ok: false, code: 'invalid_launch_quote', message: 'quote de lançamento precisa de rate_num, rate_den, source, at e evidence {brl_paid_minor, usd_units_received, tx[]}' }
   return { ok: true, quote: { rateNum, rateDen, source: q.source, at, evidence: { brlPaidMinor: paid, usdUnitsReceived: received, tx } } }
 }
+const EXCEPTION_ID = /^[1-9]\d{0,18}$/
+const validExceptionId = (id: string) => EXCEPTION_ID.test(id) && BigInt(id) <= 9223372036854775807n
 const RECEIPT_ID = /^rct_[0-9A-Z]{26}$/
 
 export const affiliateWritesAllowed = (ctx: Ctx) => ctx.affiliates?.writes !== false
@@ -118,6 +121,30 @@ export function registerAffiliates(app: FastifyInstance, ctx: Ctx, opts: Affilia
   app.post('/api/v1/affiliates/withdrawals/:id/failed', write(async (req, _reply, merchantId) =>
     markWithdrawal(ctx, merchantId, String((req.params as any).id), 'failed', { reasonCode: String((req.body as any)?.reason_code ?? 'unspecified') })))
   app.get('/api/v1/affiliates/summary', guarded(async (_req, _reply, merchantId) => aggregateView(ctx, merchantId)))
+  app.get('/api/v1/affiliates/exceptions', guarded(async (req, reply, merchantId) => {
+    const { status = 'open', after_id = '0', limit = '100' } = req.query as Record<string, unknown>
+    if (status !== 'open' && status !== 'resolved' && status !== 'all')
+      return err(reply, 422, 'invalid_exception_status', 'status deve ser open, resolved ou all')
+    if (typeof after_id !== 'string' || (after_id !== '0' && !validExceptionId(after_id)) ||
+        typeof limit !== 'string' || !/^(?:[1-9]\d?|100)$/.test(limit))
+      return err(reply, 422, 'invalid_pagination', 'use after_id válido e limit entre 1 e 100')
+    return listExceptions(ctx.db, merchantId, status, after_id, Number(limit))
+  }))
+  app.post('/api/v1/affiliates/exceptions/:id/resolve', write(async (req, reply, merchantId) => {
+    const { id } = req.params as { id: string }
+    if (!validExceptionId(id)) return err(reply, 404, 'exception_not_found', 'exceção desconhecida')
+    const key = req.headers['idempotency-key']
+    if (typeof key !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(key))
+      return err(reply, 400, 'idempotency_key_required', 'envie uma Idempotency-Key válida')
+    const body = req.body as { note?: unknown; resolved_by?: unknown } | null
+    const note = typeof body?.note === 'string' ? body.note.trim() : ''
+    const actor = typeof body?.resolved_by === 'string' ? body.resolved_by.trim() : ''
+    if (!note || note.length > 2000 || note.includes('\0'))
+      return err(reply, 422, 'invalid_resolution_note', 'envie uma nota de 1 a 2000 caracteres')
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(actor))
+      return err(reply, 422, 'invalid_resolution_actor', 'envie um identificador interno do operador em resolved_by')
+    return resolveException(ctx.db, merchantId, id, key, actor, note)
+  }))
   app.get('/api/v1/affiliates/receipts/:id', guarded(async (req, reply, merchantId) => {
     const id = String((req.params as any).id)
     const r = RECEIPT_ID.test(id) ? await receiptOf(ctx, id, merchantId) : null
@@ -129,7 +156,12 @@ export function registerAffiliates(app: FastifyInstance, ctx: Ctx, opts: Affilia
   const pub = opts.publicMerchantId
   if (!pub) return
   const pubErr = (reply: FastifyReply, e: unknown) => { if (e instanceof DomainError) return err(reply, e.httpStatus, e.code, e.message); throw e }
-  app.get('/pilot/api/affiliates', async (_req, reply) => { try { return await aggregateView(ctx, pub) } catch (e) { return pubErr(reply, e) } })
+  app.get('/pilot/api/affiliates', async (_req, reply) => {
+    try {
+      const summary = await aggregateView(ctx, pub)
+      return { ...summary, exceptions: { open: summary.exceptions.open, total: summary.exceptions.total } }
+    } catch (e) { return pubErr(reply, e) }
+  })
   app.get('/pilot/api/affiliates/:ref', async (req, reply) => {
     const ref = String((req.params as any).ref)
     if (!REF.test(ref)) return err(reply, 404, 'beneficiary_not_found', 'beneficiário desconhecido')

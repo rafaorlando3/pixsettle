@@ -243,6 +243,7 @@ describe('v7.2 F1: criação idempotente depois do ajuste', () => {
     const plain = (await e.post('/api/v1/affiliates/commissions', commission({ amount: amt('1200') }))).json()
     await e.post(`/api/v1/affiliates/commissions/${c.id}/adjust`, { amount: amt('3000'), reason_code: 'debt_offset' })
     // estado de uma base v7.1: coluna sem valor; a 015 roda de novo e reconstrói o original pela transição de criação
+    await rollback(e.db, '018_affiliate_exception_resolution.sql')
     await rollback(e.db, '017_affiliate_created_amount_lock.sql') // v7.3: a trava da 017 impede mexer no original
     await e.db.query(`ALTER TABLE affiliate_commissions DROP CONSTRAINT affiliate_commissions_created_amount`)
     await e.db.query(`ALTER TABLE affiliate_commissions ALTER COLUMN created_amount_minor DROP NOT NULL`)
@@ -323,6 +324,7 @@ describe('v7.3 F1: valor original travado no banco (X-1211)', () => {
     await e.post(`/api/v1/affiliates/commissions/${c.id}/adjust`, { amount: amt('2000'), reason_code: 'capped' })
     // base em que a 015 caiu no valor atual (comissão antiga sem transição de criação em JSON): o original estaria perdido.
     // state_transitions é só de acréscimo, então a perda é simulada direto na coluna, com a trava da 017 fora.
+    await rollback(e.db, '018_affiliate_exception_resolution.sql')
     await rollback(e.db, '017_affiliate_created_amount_lock.sql')
     await e.db.query(`UPDATE affiliate_commissions SET created_amount_minor = amount_minor WHERE id=$1`, [c.id])
     expect((await e.post('/api/v1/affiliates/commissions', body)).statusCode).toBe(409) // controle: sem o original, a repetição quebra

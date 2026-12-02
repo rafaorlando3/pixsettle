@@ -36,7 +36,16 @@ export async function onAffiliatePayoutConfirmed(tx: Tx, settlement: any, txHash
       )
     } else if (c.status === 'voided') {
       // Anulada depois de transmitida (janela entre broadcast e confirmação): o dinheiro está na cadeia; fica para uma pessoa.
-      await recordTransition(tx, 'affiliate_exception', c.id, 'voided', 'affiliate_clawback_needed', 'reconcile', txHash)
+      // A trava da comissão serializa a consulta e a inserção, inclusive para confirmações concorrentes.
+      const duplicate = await tx.query(
+        `SELECT 1 FROM state_transitions
+          WHERE entity='affiliate_exception' AND entity_id=$1 AND to_state='affiliate_clawback_needed'
+            AND source='reconcile' AND lower(reason)=lower($2)
+          LIMIT 1`, [c.id, txHash],
+      )
+      if (!duplicate.rowCount) {
+        await recordTransition(tx, 'affiliate_exception', c.id, 'voided', 'affiliate_clawback_needed', 'reconcile', txHash)
+      }
     }
   }
   const w = (await tx.query(`SELECT * FROM affiliate_withdrawals WHERE settlement_id=$1 FOR UPDATE`, [settlement.id])).rows[0]
