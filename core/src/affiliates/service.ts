@@ -306,8 +306,8 @@ export async function voidCommission(ctx: Ctx, merchantId: string, commissionId:
   // A recusa grava só a exceção sob a trava da comissão. A resposta 409 é emitida após o commit.
   const refusal = await withTx(ctx.db, async tx => {
     const c = await lockCommissionAndSettlement(tx, merchantId, commissionId)
-    const refuse = async (code: string, detail: string, evidence: { id: string; created_at: Date }[] = []) => {
-      const fact = createHash('sha256').update(JSON.stringify([code, reasonCode, c.settlement_id, evidence.map(e => e.id)])).digest('hex')
+    const refuse = async (code: string, detail: string, evidence: { id: string; created_at: Date }[] = [], phase?: 'finalized_deficit' | 'in_flight_deficit') => {
+      const fact = createHash('sha256').update(JSON.stringify([code, reasonCode, c.settlement_id, phase ?? null, evidence.map(e => e.id)])).digest('hex')
       // Linhas anteriores à migração não carregam a identidade do fato. Evidência posterior permite nova ocorrência.
       const latestEvidence = evidence.reduce((latest, row) => Math.max(latest, row.created_at.getTime()), 0)
       await tx.query(
@@ -336,10 +336,14 @@ export async function voidCommission(ctx: Ctx, merchantId: string, commissionId:
     if ((c.status === 'released' || c.status === 'settling') && c.custody === 'pool') { // só o que entrou no disponível custodiado sai dele
       const bal = await balances(tx, c.beneficiary_id)
       if (bal.available - BigInt(c.usd_units) < 0n) {
-        const blocking = (await tx.query(
-          `SELECT id, created_at FROM affiliate_withdrawals WHERE beneficiary_id=$1
-            AND status IN ('requested','paid','settling','settled') ORDER BY id`, [c.beneficiary_id])).rows
-        return refuse('withdrawal_in_progress', `saque em andamento consome este crédito (disponível US$ ${fmtUsd(bal.available)}); resolva o saque (pago ou falhou) antes de anular (exceção registrada)`, blocking)
+        const inFlight = (await tx.query<{ id: string; created_at: Date; usd_units: string }>(
+          `SELECT id, created_at, usd_units FROM affiliate_withdrawals
+            WHERE beneficiary_id=$1 AND status IN ('requested','settling') ORDER BY id`, [c.beneficiary_id])).rows
+        const inFlightUnits = inFlight.reduce((total, item) => total + BigInt(item.usd_units), 0n)
+        // Se o déficit já existe só com saques concluídos, saques posteriores não identificam um fato desta comissão.
+        if (bal.available + inFlightUnits < BigInt(c.usd_units))
+          return refuse('withdrawal_in_progress', 'os saques concluídos já consumiram o saldo necessário para anular este crédito (exceção registrada)', [], 'finalized_deficit')
+        return refuse('withdrawal_in_progress', `saque em andamento consome este crédito (disponível US$ ${fmtUsd(bal.available)}); resolva o saque (pago ou falhou) antes de anular (exceção registrada)`, inFlight, 'in_flight_deficit')
       }
     }
     // Daqui em diante só efeitos. Nada saiu: segura a liquidação ANTES de anular; sem tentativa, a liquidação encerra;

@@ -47,7 +47,7 @@ export async function listExceptions(db: Ctx['db'], merchantId: string, status: 
                                AND a.status = ANY($5::text[]))
                     OR EXISTS (SELECT 1 FROM settlements s WHERE s.id=c.settlement_id AND s.status IN ('confirmed','manual_review'))
                     OR t.exception_code='withdrawal_in_progress'
-                    OR (t.source='api' AND t.exception_code IS NULL AND c.custody='pool'
+                    OR (c.custody='pool' AND (c.released_at IS NOT NULL OR c.status IN ('released','settling'))
                         AND EXISTS (SELECT 1 FROM affiliate_withdrawals w WHERE w.beneficiary_id=c.beneficiary_id
                                     AND w.status IN ('requested','paid','settling','settled')))
                  THEN 'unknown'

@@ -11,6 +11,8 @@ import { setup } from './helpers.js'
 const exceptions = '/api/v1/affiliates/exceptions'
 const summary = '/api/v1/affiliates/summary'
 const commissions = '/api/v1/affiliates/commissions'
+const withdrawals = '/api/v1/affiliates/withdrawals'
+const beneficiaryRef = 'aff_' + 'a'.repeat(32)
 const firstSeen = '2026-11-30T16:06:36.402Z'
 const reviewed = { note: 'Conferência de teste concluída.', resolved_by: 'operadora_teste' }
 const drops: Array<() => Promise<void>> = []
@@ -48,17 +50,44 @@ async function env() {
       headers: { ...headers(other), ...(key === undefined ? {} : { 'idempotency-key': key }) },
     })
 
-  async function releasedCommission(other = false) {
+  async function createCommission(other = false) {
     const created = await post(commissions, {
-      source_event_id: `case_${randomUUID()}`, beneficiary_ref: 'aff_' + 'a'.repeat(32),
+      source_event_id: `case_${randomUUID()}`, beneficiary_ref: beneficiaryRef,
       amount: { amount: '5000', currency: 'BRL', scale: 2 },
     }, other)
     expect(created.statusCode).toBe(201)
-    const id = created.json().id as string
+    return created.json().id as string
+  }
+
+  async function releasedCommission(other = false) {
+    const id = await createCommission(other)
     const released = await post(`${commissions}/${id}/release`, {}, other)
     expect(released.statusCode).toBe(200)
     expect(released.json().status).toBe('released')
     return { id, settlement: released.json().payout.settlement_id as string }
+  }
+
+  async function requestPixWithdrawal(units: string) {
+    const simulated = await post(`/api/v1/affiliates/beneficiaries/${beneficiaryRef}/withdrawals/simulate`, {
+      kind: 'pix', usd_units: units,
+    })
+    expect(simulated.statusCode).toBe(200)
+    const created = await post(withdrawals, { lock_id: simulated.json().lock_id })
+    expect(created.statusCode).toBe(201)
+    expect(created.json().status).toBe('requested')
+    return created.json().id as string
+  }
+
+  async function declarePixPaid(id: string) {
+    const result = await post(`${withdrawals}/${id}/paid`, { pix_e2e_id: 'E' + randomUUID().replaceAll('-', '') })
+    expect(result.statusCode).toBe(200)
+    expect(result.json().status).toBe('paid')
+  }
+
+  async function refuseVoidForWithdrawal(id: string) {
+    const result = await post(`${commissions}/${id}/void`, { reason_code: 'order_voided' })
+    expect(result.statusCode).toBe(409)
+    expect(result.json().error.code).toBe('withdrawal_in_progress')
   }
 
   async function legacyException(commission: string, reason = 'order_voided', at = firstSeen) {
@@ -94,7 +123,10 @@ async function env() {
     return rows[0]
   }
 
-  return { ...e, app, get, post, resolve, releasedCommission, legacyException, unknownAttempt, financialState }
+  return {
+    ...e, app, get, post, resolve, createCommission, releasedCommission, requestPixWithdrawal, declarePixPaid,
+    refuseVoidForWithdrawal, legacyException, unknownAttempt, financialState,
+  }
 }
 
 describe('API de exceções de afiliados', () => {
@@ -198,6 +230,7 @@ describe('API de exceções de afiliados', () => {
     const id = await e.legacyException(c.id)
     const validKey = 'valid-after-rejection'
     expect((await e.resolve(id, validKey, { ...reviewed, note: ' \t\n ' })).statusCode).toBe(422)
+    expect((await e.resolve(id, validKey, { ...reviewed, note: '\u200b\u200d\u2060\u0001' })).statusCode).toBe(422)
     expect((await e.resolve(id, validKey, { resolved_by: reviewed.resolved_by })).statusCode).toBe(422)
     expect((await e.resolve(id)).statusCode).toBe(400)
     expect((await e.resolve(id, validKey, { note: reviewed.note, resolved_by: ' ' })).statusCode).toBe(422)
@@ -266,10 +299,56 @@ describe('API de exceções de afiliados', () => {
     expect((await e.get(summary)).json()).toMatchObject({ exceptions: { open: 1, total: 2 } })
   })
 
+  it('mantém encerrada a exceção quando um saque adicional só agrava o déficit definitivo', async () => {
+    const e = await env()
+    const target = await e.releasedCommission()
+    await e.releasedCommission()
+    // Saldo das duas comissões: 19,230768 USD. Sem a comissão-alvo restariam 9,615384 USD.
+    // A primeira declaração de 11 USD já impede a anulação. A segunda não muda a classe desse fato.
+    await e.declarePixPaid(await e.requestPixWithdrawal('11000000'))
+    await e.refuseVoidForWithdrawal(target.id)
+    const opening = (await e.get(exceptions)).json().exceptions
+    expect(opening).toMatchObject([{ commission_id: target.id, exception_code: 'withdrawal_in_progress' }])
+    const beforeResolution = await e.financialState()
+    expect((await e.resolve(opening[0].id, 'review-definitive-shortfall')).statusCode).toBe(200)
+    expect(await e.financialState()).toEqual(beforeResolution)
+
+    await e.declarePixPaid(await e.requestPixWithdrawal('1000000'))
+    await e.refuseVoidForWithdrawal(target.id)
+    expect((await e.get(exceptions)).json().exceptions).toEqual([])
+    expect((await e.get(summary)).json()).toMatchObject({ exceptions: { open: 0, total: 1 } })
+  })
+
+  it('abre um fato novo quando o saque em andamento passa a deixar um déficit definitivo', async () => {
+    const e = await env()
+    const target = await e.releasedCommission()
+    const withdrawal = await e.requestPixWithdrawal('1000000')
+    await e.refuseVoidForWithdrawal(target.id)
+    const opening = (await e.get(exceptions)).json().exceptions
+    expect(opening).toMatchObject([{ commission_id: target.id, exception_code: 'withdrawal_in_progress' }])
+    const beforeResolution = await e.financialState()
+    expect((await e.resolve(opening[0].id, 'review-pending-shortfall')).statusCode).toBe(200)
+    expect(await e.financialState()).toEqual(beforeResolution)
+
+    await e.declarePixPaid(withdrawal)
+    await e.refuseVoidForWithdrawal(target.id)
+    const newCase = (await e.get(exceptions)).json().exceptions
+    expect(newCase).toMatchObject([{ commission_id: target.id, exception_code: 'withdrawal_in_progress' }])
+    expect(newCase[0].id).not.toBe(opening[0].id)
+    expect((await e.get(summary)).json()).toMatchObject({ exceptions: { open: 1, total: 2 } })
+  })
+
   it('não atribui à comissão um saque de carteira já liquidado com saldo do beneficiário', async () => {
     const e = await env()
     const c = await e.releasedCommission()
     const legacyId = await e.legacyException(c.id, 'legacy_order_voided')
+    const pending = await e.createCommission()
+    await e.db.query(
+      `INSERT INTO state_transitions (entity, entity_id, from_state, to_state, reason, source)
+       SELECT 'affiliate_exception', id, status, 'affiliate_amount_changed', 'amount_minor (abcdeffedcba)', 'apply'
+       FROM affiliate_commissions WHERE id IN ($1, $2) ORDER BY released_at NULLS LAST`,
+      [c.id, pending],
+    )
     const lockId = `qlk_${ulid()}`
     const settlementId = newId('stl')
     const withdrawalId = `wdr_${ulid()}`
@@ -298,13 +377,13 @@ describe('API de exceções de afiliados', () => {
     expect(rowCount).toBe(1)
     const before = await e.financialState()
 
-    const result = await e.post(`${commissions}/${c.id}/void`, { reason_code: 'order_voided' })
-    expect(result.statusCode).toBe(409)
-    expect(result.json().error.code).toBe('withdrawal_in_progress')
+    await e.refuseVoidForWithdrawal(c.id)
     const list = await e.get(exceptions)
     expect(list.statusCode).toBe(200)
     expect(list.json().exceptions).toMatchObject([
       { id: legacyId, commission_id: c.id, exception_code: null, network_status: 'unknown' },
+      { commission_id: c.id, commission_status: 'released', exception_code: 'affiliate_amount_changed', network_status: 'unknown' },
+      { commission_id: pending, commission_status: 'pending', exception_code: 'affiliate_amount_changed', network_status: 'not_sent' },
       { commission_id: c.id, exception_code: 'withdrawal_in_progress', network_status: 'unknown' },
     ])
     expect(await e.financialState()).toEqual(before)

@@ -5,6 +5,7 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM state_transitions
      WHERE resolved_exception_id IS NOT NULL OR exception_fact_key IS NOT NULL
+        OR exception_actor IS NOT NULL OR exception_code IS NOT NULL
   ) THEN
     RAISE EXCEPTION 'affiliate exception audit exists; retain migration 018 and roll back code only';
   END IF;

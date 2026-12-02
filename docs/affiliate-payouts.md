@@ -569,7 +569,7 @@ upgrades or repairs a bound database (repair is a manual, recorded operation; pr
 
 O resumo autenticado inclui `exceptions: {open, total, oldest_open_at}`. `exceptions_for_human` é o
 mesmo número de ocorrências abertas. O total inclui as resolvidas e consolida confirmações repetidas pelo
-diário para a mesma comissão e transação. A leitura pública mostra somente as contagens. As transições
+diário para a mesma comissão e transação e replays legados da mesma revisão de lote. A leitura pública mostra somente as contagens. As transições
 originais permanecem no histórico.
 
 - `GET /api/v1/affiliates/exceptions` retorna `{exceptions, next_after_id}` do lojista autenticado.
@@ -587,6 +587,8 @@ originais permanecem no histórico.
   caso, nota e ator retorna a resposta original. Uma chave nova para o mesmo caso já resolvido ou uma
   chave reaproveitada com outro conteúdo retorna 409. IDs de outro lojista retornam 404.
 - A baixa acrescenta apenas uma transição e seu registro de idempotência. Uma ocorrência posterior fica aberta.
+  No pool, a passagem de um déficit em andamento para um déficit causado por saques concluídos é um fato distinto.
+  Cada saque posterior que mantém o mesmo déficit definitivo não cria nova exceção por si só.
   A migração 018 é aditiva. Após gravar baixas ou novas identidades de fatos, preserve-a durante a reversão
   do código. A versão anterior voltaria a contar o histórico, inclusive as baixas, e manteria o Odin bloqueado
   até a reinstalação desta correção.

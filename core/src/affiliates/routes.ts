@@ -139,7 +139,7 @@ export function registerAffiliates(app: FastifyInstance, ctx: Ctx, opts: Affilia
     const body = req.body as { note?: unknown; resolved_by?: unknown } | null
     const note = typeof body?.note === 'string' ? body.note.trim() : ''
     const actor = typeof body?.resolved_by === 'string' ? body.resolved_by.trim() : ''
-    if (!note || note.length > 2000 || note.includes('\0'))
+    if (note.length > 2000 || !/[\p{L}\p{N}\p{P}\p{S}]/u.test(note) || /\p{Cc}/u.test(note.replace(/[\r\n\t]/g, '')))
       return err(reply, 422, 'invalid_resolution_note', 'envie uma nota de 1 a 2000 caracteres')
     if (!/^[A-Za-z0-9._:-]{1,128}$/.test(actor))
       return err(reply, 422, 'invalid_resolution_actor', 'envie um identificador interno do operador em resolved_by')
