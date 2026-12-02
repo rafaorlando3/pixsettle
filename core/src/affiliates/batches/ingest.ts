@@ -73,14 +73,18 @@ export async function ingestCommissionBatch(db: Db, v: ValidatedBatch, receiptKe
 
 const VOID_REASONS: Record<string, string> = { voided: 'order_voided', lost: 'program_loss' }
 const kindOf = (affiliateId: string): BeneficiaryKind => (affiliateId.startsWith('par_') ? 'partner_percent' : 'affiliate')
-/** Campos que a comissão fixa ao nascer; uma revisão que os troque não é "a mesma comissão". */
-function immutableDiff(prior: any, r: any): string[] {
-  const out: string[] = []
-  if (BigInt(prior.amount_minor) !== BigInt(r.amount_minor)) out.push('amount_minor')
-  if (prior.beneficiary_ref !== r.affiliate_id) out.push('affiliate_id')
-  if (prior.kind !== kindOf(r.affiliate_id)) out.push('kind')
-  if ((prior.order_ref ?? null) !== (r.order_id ?? null)) out.push('order_id')
-  if (new Date(prior.occurred_at).getTime() !== new Date(r.created_at).getTime()) out.push('created_at')
+/** Valores observados que divergem dos campos fixados na criação. */
+function immutableDiff(prior: any, r: any): Array<[string, string | null]> {
+  const out: Array<[string, string | null]> = []
+  const amount = BigInt(r.amount_minor)
+  const kind = kindOf(r.affiliate_id)
+  const orderId = r.order_id ?? null
+  const createdAt = new Date(r.created_at)
+  if (BigInt(prior.amount_minor) !== amount) out.push(['amount_minor', amount.toString()])
+  if (prior.beneficiary_ref !== r.affiliate_id) out.push(['affiliate_id', r.affiliate_id])
+  if (prior.kind !== kind) out.push(['kind', kind])
+  if ((prior.order_ref ?? null) !== orderId) out.push(['order_id', orderId])
+  if (new Date(prior.occurred_at).getTime() !== createdAt.getTime()) out.push(['created_at', createdAt.toISOString()])
   return out
 }
 
@@ -124,10 +128,10 @@ export async function applyCommissionRevisions(ctx: Ctx, origin: string, store: 
       if (prior && changed.length) {
         // Campos imutáveis mudaram depois de a comissão nascer (valor, afiliado, pedido, tipo ou data): nada é liberado nem anulado
         // sobre o domínio antigo; a divergência fica registrada para uma pessoa, campo a campo.
-        const code = changed.length === 1 && changed[0] === 'amount_minor' ? 'affiliate_amount_changed' : 'affiliate_identity_changed'
-        const reason = `${changed.join(',')} (${r.revision.slice(0, 12)})`
-        const observed = { amount_minor: r.amount_minor, affiliate_id: r.affiliate_id, kind: kindOf(r.affiliate_id), order_id: r.order_id, created_at: r.created_at }
-        const fact = createHash('sha256').update(canonicalJson(changed.map(field => [field, observed[field as keyof typeof observed]]))).digest('hex')
+        const fields = changed.map(([field]) => field)
+        const code = fields.length === 1 && fields[0] === 'amount_minor' ? 'affiliate_amount_changed' : 'affiliate_identity_changed'
+        const reason = `${fields.join(',')} (${r.revision.slice(0, 12)})`
+        const fact = createHash('sha256').update(canonicalJson(changed)).digest('hex')
         await withTx(ctx.db, tx => tx.query(
             `INSERT INTO state_transitions (entity, entity_id, from_state, to_state, reason, source, exception_fact_key)
              SELECT 'affiliate_exception',$1,$2,$3,$4,'apply',$5

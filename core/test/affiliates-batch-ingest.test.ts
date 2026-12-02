@@ -95,6 +95,18 @@ describe('ingestão por lote assinado alimenta o domínio', () => {
     expect(await e.apply()).toEqual({ applied: 1, failed: 0, retry: false })
     expect((await e.db.query(`SELECT reason FROM state_transitions WHERE entity='affiliate_exception' AND to_state='affiliate_identity_changed' ORDER BY id DESC LIMIT 1`)).rows[0].reason).toMatch(/order_id,created_at/)
     expect((await e.domain())[0]).toMatchObject({ status: 'pending' })
+    // created_at vem do PostgreSQL como Date. Dois instantes diferentes são dois fatos.
+    for (const [date, updateDay, count] of [['2026-09-30', '08', 2], ['2026-09-29', '09', 3]] as const) {
+      const previous = (await e.db.query('SELECT last_batch_sha256 FROM affiliate_commission_streams')).rows[0].last_batch_sha256
+      await e.ingest(batch([ev(1, {
+        order_id: 'ord_ffffffffffffffff', created_at: `${date}T00:00:00Z`,
+        status: 'active', released_at: '2026-10-07T00:00:00Z', source_updated_at: `2026-10-${updateDay}T00:00:00Z`,
+      })], { previous_batch_sha256: previous }))
+      expect(await e.apply()).toEqual({ applied: 1, failed: 0, retry: false })
+      const rows = await e.db.query(`SELECT count(*)::int AS n FROM state_transitions
+           WHERE entity='affiliate_exception' AND to_state='affiliate_identity_changed'`)
+      expect(rows.rows[0].n).toBe(count)
+    }
     // cotação fora do ar: nada aplicado, retry; depois volta
     const u = await env()
     await u.ingest(batch([ev(7)]))
